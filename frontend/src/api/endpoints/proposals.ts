@@ -64,3 +64,17 @@ export async function answerGapFill(id: string, proposalQuestionId: string, answ
   form.append('answer_text', answerText)
   return multipart(`/api/proposals/${id}/gap-fill/answer`, form)
 }
+
+export async function editQuestionAnswer(id: string, proposalQuestionId: string, answerText: string): Promise<ProposalForm> {
+  const form = new FormData()
+  form.append('answer_text', answerText)
+  return multipart(`/api/proposals/${id}/questions/${encodeURIComponent(proposalQuestionId)}/answer`, form)
+}
+
+export async function confirmProposal(id: string): Promise<ProposalForm> {
+  return apiRequest<ProposalForm>(`/api/proposals/${id}/confirm`, { method: 'POST' })
+}
+
+export async function getCurrentProposal(): Promise<ProposalForm | null> {
+  return apiRequest<ProposalForm | null>('/api/proposals/current')
+}

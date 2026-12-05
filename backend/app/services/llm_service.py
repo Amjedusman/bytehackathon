@@ -3,6 +3,8 @@ import subprocess
 import time
 from typing import Any
 
+import httpx
+
 from pathlib import Path
 
 from app.core.config import settings
@@ -25,7 +27,53 @@ class LLMServiceError(Exception):
     pass
 
 
-def _run_opencode_api(method: str, path: str, body: dict | None = None, timeout: int = 120) -> Any:
+# Fast path: call the warm opencode server directly. Each `opencode api` CLI call starts a new
+# Node process, which costs a second or more per call. If the server path is not available,
+# we fall back to the CLI and skip the HTTP path for a short while.
+_http_client: httpx.Client | None = None
+_http_disabled_until = 0.0
+HTTP_BACKOFF_SECONDS = 60.0
+
+
+class _HttpUnavailable(Exception):
+    pass
+
+
+def _get_http_client() -> httpx.Client:
+    global _http_client
+    if _http_client is None:
+        _http_client = httpx.Client(base_url=settings.opencode_server_url, timeout=150)
+    return _http_client
+
+
+def _parse_body(text: str) -> Any:
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _run_http(method: str, path: str, body: dict | None, timeout: int) -> Any:
+    global _http_disabled_until
+    if time.time() < _http_disabled_until:
+        raise _HttpUnavailable()
+    try:
+        resp = _get_http_client().request(method.upper(), path, json=body, timeout=timeout)
+    except httpx.HTTPError as e:
+        _http_disabled_until = time.time() + HTTP_BACKOFF_SECONDS
+        raise _HttpUnavailable() from e
+    if resp.status_code == 404:
+        _http_disabled_until = time.time() + HTTP_BACKOFF_SECONDS
+        raise _HttpUnavailable()
+    if resp.status_code >= 400:
+        raise LLMServiceError(f"opencode API failed ({method} {path}): HTTP {resp.status_code} {resp.text[:500]}")
+    return _parse_body(resp.text)
+
+
+def _run_cli(method: str, path: str, body: dict | None, timeout: int) -> Any:
     cmd = [settings.opencode_bin, "api", method.upper(), path]
     if body is not None:
         cmd += ["-d", json.dumps(body)]
@@ -38,13 +86,16 @@ def _run_opencode_api(method: str, path: str, body: dict | None = None, timeout:
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise LLMServiceError(f"opencode API failed ({method} {path}): {err[:1000]}")
-    out = (proc.stdout or "").strip()
-    if not out:
-        return None
+    return _parse_body(proc.stdout or "")
+
+
+def _run_opencode_api(method: str, path: str, body: dict | None = None, timeout: int = 120) -> Any:
     try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return out
+        return _run_http(method, path, body, timeout)
+    except _HttpUnavailable:
+        return _run_cli(method, path, body, timeout)
+    except httpx.TimeoutException as e:
+        raise LLMServiceError("opencode API timed out.") from e
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:

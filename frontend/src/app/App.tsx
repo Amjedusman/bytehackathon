@@ -2,9 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AuthProvider, useAuth } from '../features/auth/AuthContext'
 import { LoginPage } from '../pages/LoginPage'
 import { RegisterPage } from '../pages/RegisterPage'
-import { HomePage } from '../pages/HomePage'
-import { InterviewPage } from '../pages/InterviewPage'
-import { ProposalPage } from '../pages/ProposalPage'
+import { JourneyPage } from '../features/journey/JourneyPage'
 import { BasicDetailsModal } from '../features/onboarding/BasicDetailsModal'
 import type { ReactNode } from 'react'
 
@@ -47,30 +45,17 @@ function AppRoutes() {
           </PublicOnlyRoute>
         }
       />
+      {/* One journey: interview, summary, form, review. The old pages are folded into it. */}
       <Route
         path="/"
         element={
           <ProtectedRoute>
-            <HomePage />
+            <JourneyPage />
           </ProtectedRoute>
         }
       />
-      <Route
-        path="/interview"
-        element={
-          <ProtectedRoute>
-            <InterviewPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/proposal"
-        element={
-          <ProtectedRoute>
-            <ProposalPage />
-          </ProtectedRoute>
-        }
-      />
+      <Route path="/interview" element={<Navigate to="/" replace />} />
+      <Route path="/proposal" element={<Navigate to="/" replace />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   )
@@ -80,9 +65,7 @@ export function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
-        <div className="app-shell">
-          <AppRoutes />
-        </div>
+        <AppRoutes />
       </BrowserRouter>
     </AuthProvider>
   )

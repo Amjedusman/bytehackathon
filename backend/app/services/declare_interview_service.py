@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -9,6 +10,8 @@ from fastapi import HTTPException, UploadFile, status
 from app.services.llm_service import LLMServiceError, chat_json
 from app.services.storage_service import save_upload
 from app.services.vision_service import VisionServiceError, analyze_medical_image
+
+logger = logging.getLogger("app.interview")
 
 DECLARE_SYSTEM_PROMPT = """You are DECLARE, an insurance medical disclosure interview assistant.
 You are NOT a doctor, diagnostician, underwriter, or approval authority.
@@ -76,19 +79,46 @@ async def _next_turn_index(db, session_id: str) -> int:
     return (int(last["turn_index"]) + 1) if last else 1
 
 
-def _compact_turns(turns: list[dict], limit: int = 8) -> list[dict[str, Any]]:
-    items = []
-    for t in turns[-limit:]:
-        items.append({
+INTERVIEW_TURN_CAP = 12
+TURN_TEXT_LIMIT = 200
+FINAL_DISCLOSURE_QUESTION = (
+    "Is there anything else about your health, medicines, or medical history that you have not told us yet "
+    "and that an insurer would want to know?"
+)
+
+
+def _trim(value: Any, limit: int = TURN_TEXT_LIMIT) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _compact_turns(turns: list[dict]) -> list[dict[str, Any]]:
+    """All turns, each text field trimmed. Older vision blobs are dropped; their reason is kept."""
+    return [
+        {
             "turn_index": t.get("turn_index"),
-            "question": t.get("question_text"),
+            "question": _trim(t.get("question_text")),
             "question_type": t.get("question_type"),
             "category": t.get("category"),
-            "answer_text": t.get("answer_text"),
-            "vision_reason": t.get("vision_reason"),
-            "vision_result": t.get("vision_result"),
-        })
-    return items
+            "answer_text": _trim(t.get("answer_text")),
+            "vision_reason": _trim(t.get("vision_reason")),
+        }
+        for t in turns
+    ]
+
+
+def _latest_answer_payload(turn: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "question_id": str(turn["id"]),
+        "question": turn.get("question_text"),
+        "question_type": turn.get("question_type"),
+        "category": turn.get("category"),
+        "answer_text": turn.get("answer_text"),
+        "vision_finding": turn.get("vision_result"),
+        "vision_reason": turn.get("vision_reason"),
+    }
 
 
 def _fallback_first_question() -> dict[str, Any]:
@@ -171,15 +201,50 @@ def _build_user_prompt(*, session: dict, turns: list[dict], latest_answer: dict[
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _forced_step(turns: list[dict]) -> dict[str, Any] | None:
+    """
+    Past the turn cap the interview stops choosing its own questions: it asks the fixed
+    final-disclosure question once, then ends for review. No model call, so it always finishes.
+    """
+    answered = [t for t in turns if t.get("answered_at")]
+    if len(answered) < INTERVIEW_TURN_CAP:
+        return None
+    final_asked = any(t.get("question_type") == "FINAL_REVIEW" for t in turns)
+    if not final_asked:
+        return _normalize_question_payload({
+            "message": "Thank you. We have covered the main areas. One last check before your summary.",
+            "question": FINAL_DISCLOSURE_QUESTION,
+            "question_type": "FINAL_REVIEW",
+            "category": "FINAL_REVIEW",
+            "allow_image_upload": True,
+            "interview_status": "IN_PROGRESS",
+        })
+    return _normalize_question_payload({
+        "message": "Thank you. Please review your summary.",
+        "question": None,
+        "question_type": "NONE",
+        "category": "FINAL_REVIEW",
+        "interview_status": "REVIEW_REQUIRED",
+    })
+
+
+INTERVIEW_RETRY_MESSAGE = "The interview assistant did not respond. Your answer was saved. Please try again."
+
+
 async def _call_declare_llm(*, session: dict, turns: list[dict], latest_answer: dict[str, Any] | None, mode: str) -> dict[str, Any]:
+    forced = _forced_step(turns)
+    if forced is not None:
+        return forced
     user_prompt = _build_user_prompt(session=session, turns=turns, latest_answer=latest_answer, mode=mode)
     try:
-        raw = await asyncio.to_thread(chat_json, system=DECLARE_SYSTEM_PROMPT, user=user_prompt)
+        # system="" on purpose: the declare agent already carries DECLARE.md; sending it again doubled the prompt.
+        raw = await asyncio.to_thread(chat_json, system="", user=user_prompt)
         return _normalize_question_payload(raw)
-    except LLMServiceError:
+    except LLMServiceError as e:
         if mode == "start":
             return _normalize_question_payload(_fallback_first_question())
-        raise
+        logger.exception("interview model call failed session_id=%s", session.get("id"))
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=INTERVIEW_RETRY_MESSAGE) from e
 
 
 def _apply_state_updates(session: dict, normalized: dict[str, Any]) -> dict:
@@ -276,8 +341,11 @@ async def start_or_resume_interview(db, *, user_id) -> dict[str, Any]:
                 "allow_image_upload": False,
                 "turn_id": None,
             }
-        # in-progress but no pending turn - generate next
-        normalized = await _call_declare_llm(session=existing, turns=turns, latest_answer=None, mode="answer")
+        # in-progress but no pending turn (e.g. the model failed after the answer was saved):
+        # generate the next question from the last answered turn, so the interview does not restart.
+        answered = [t for t in turns if t.get("answered_at")]
+        last_answer = _latest_answer_payload(answered[-1]) if answered else None
+        normalized = await _call_declare_llm(session=existing, turns=turns, latest_answer=last_answer, mode="answer")
         update = _apply_state_updates(existing, normalized)
         if normalized.get("question"):
             next_turn = {
@@ -392,6 +460,14 @@ async def submit_answer(db, *, session_id, user_id, turn_id, answer_text: str | 
     if not answer_text and image is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please provide an answer or upload an image.")
 
+    # Claim the question before any slow work, so a double submit saves only one answer.
+    claim = await db.interview_turns.update_one(
+        {"id": str(turn["id"]), "answered_at": None},
+        {"$set": {"answer_text": answer_text or None, "answered_at": _now()}},
+    )
+    if claim.matched_count == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This question has already been answered.")
+
     vision_payload: dict[str, Any] | None = None
     vision_reason: str | None = None
 
@@ -458,27 +534,16 @@ async def submit_answer(db, *, session_id, user_id, turn_id, answer_text: str | 
     await db.interview_turns.update_one(
         {"id": str(turn["id"])},
         {"$set": {
-            "answer_text": answer_text or None,
-            "answered_at": _now(),
             "vision_reason": vision_reason,
             "vision_result": _safe_json(vision_payload) if vision_payload else None,
         }},
     )
     turn["answer_text"] = answer_text or None
-    turn["answered_at"] = _now()
     turn["vision_reason"] = vision_reason
     turn["vision_result"] = vision_payload
 
     turns = await _get_turns(db, session["id"])
-    latest_answer = {
-        "question_id": str(turn["id"]),
-        "question": turn.get("question_text"),
-        "question_type": turn.get("question_type"),
-        "category": turn.get("category"),
-        "answer_text": turn.get("answer_text"),
-        "vision_finding": vision_payload,
-        "vision_reason": vision_reason,
-    }
+    latest_answer = _latest_answer_payload(turn)
 
     normalized = await _call_declare_llm(session=session, turns=turns, latest_answer=latest_answer, mode="answer")
     update = _apply_state_updates(session, normalized)
@@ -532,7 +597,7 @@ async def generate_summary(db, *, session_id, user_id) -> dict[str, Any]:
         "session_id": str(session["id"]),
         "facts": (session.get("collected_facts") or [])[-200:],
         "gaps": (session.get("disclosure_gaps") or [])[-200:],
-        "turns": _compact_turns(turns, limit=100),
+        "turns": _compact_turns(turns),
         "instruction": (
             "Create a final insurance medical disclosure summary. Distinguish customer-reported conditions, medications, "
             "hospitalizations/surgeries, investigations, lifestyle disclosures, document-supported findings, confirmed gaps, "
@@ -551,7 +616,7 @@ async def generate_summary(db, *, session_id, user_id) -> dict[str, Any]:
             "hospitalizations_surgeries": [],
             "investigations": [],
             "lifestyle": [],
-            "document_supported_findings": [t.get("vision_result") for t in _compact_turns(turns, limit=100) if t.get("vision_result")],
+            "document_supported_findings": [t.get("vision_result") for t in turns if t.get("vision_result")],
             "confirmed_gaps": [],
             "potential_gaps": [g for g in (session.get("disclosure_gaps") or []) if isinstance(g, dict)],
             "unresolved_information": [],
@@ -620,9 +685,9 @@ async def confirm_summary(db, *, session_id, user_id) -> dict[str, Any]:
 async def get_confirmed_medical_history(db, *, user_id: str) -> dict[str, Any]:
     """Collect saved/confirmed user medical history for proposal matching."""
     profile = await db.user_profiles.find_one({"user_id": _sid(user_id)})
-    # latest completed/confirmed session
+    # Only a confirmed session (status "completed", set by confirm_summary) is trusted for proposal matching.
     session = await db.interview_sessions.find_one(
-        {"user_id": _sid(user_id), "purpose": "medical_history", "status": {"$in": ["review_required", "completed"]}},
+        {"user_id": _sid(user_id), "purpose": "medical_history", "status": "completed"},
         sort=[("started_at", -1)],
     )
     summary = None

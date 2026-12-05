@@ -7,7 +7,9 @@ export type ProposalQuestion = {
   notes?: string | null
   category?: 'HEALTH' | 'LIFESTYLE' | 'OTHER' | string
   answer?: string | null
-  status: 'answered' | 'missing' | 'uncertain' | 'skipped' | string
+  status: 'answered' | 'needs_confirmation' | 'missing' | 'uncertain' | 'skipped' | string
+  suggested_answer?: string | null
+  evidence?: string | null
   source?: string | null
   confidence?: number | null
   reason?: string | null

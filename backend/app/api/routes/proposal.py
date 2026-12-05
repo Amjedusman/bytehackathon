@@ -20,6 +20,11 @@ async def upload_proposal(current_user: CurrentUser, db: DbSession, file: Upload
     return await proposal_service.create_proposal(db, user_id=str(current_user.id), file=file)
 
 
+@router.get("/current")
+async def get_current_proposal(current_user: CurrentUser, db: DbSession):
+    return await proposal_service.get_current_proposal(db, user_id=str(current_user.id))
+
+
 @router.get("/{proposal_id}")
 async def get_proposal(proposal_id: str, current_user: CurrentUser, db: DbSession):
     return await proposal_service.get_proposal(db, proposal_id=_id(proposal_id), user_id=str(current_user.id))
@@ -55,3 +60,26 @@ async def answer_gap_question(
         proposal_question_id=proposal_question_id,
         answer_text=answer_text,
     )
+
+
+@router.post("/{proposal_id}/questions/{proposal_question_id}/answer")
+async def edit_question_answer(
+    proposal_id: str,
+    proposal_question_id: str,
+    current_user: CurrentUser,
+    db: DbSession,
+    answer_text: str = Form(...),
+):
+    return await proposal_service.edit_answer(
+        db,
+        proposal_id=_id(proposal_id),
+        user_id=str(current_user.id),
+        proposal_question_id=proposal_question_id,
+        answer_text=answer_text,
+    )
+
+
+@router.post("/{proposal_id}/confirm")
+async def confirm_proposal(proposal_id: str, current_user: CurrentUser, db: DbSession):
+    return await proposal_service.confirm_proposal(db, proposal_id=_id(proposal_id), user_id=str(current_user.id))
+

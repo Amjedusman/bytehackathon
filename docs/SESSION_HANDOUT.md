@@ -92,5 +92,22 @@ Health: `GET /health`, `GET /health/vision`.
 - Full E2E not verified against live Atlas + local opencode/vision runtime in this session; compile/import/tsc checks passed.
 - `opencode api`/background service must be running and `declare` agent must exist in project context.
 - Vision 4-bit model download may be required on first load.
-- Proposal extraction/matching quality depends on vision+LLM output; fallback exists but is basic.
+- Proposal extraction/matching quality depends on the LLM's classification (HEALTH / LIFESTYLE / OTHER). The keyword fallback was removed; if the model fails, the form shows an error instead of guessed questions.
 - `backend/atlas-credentials.env` was present in workspace and contains secrets; keep gitignored.
+
+## Critical fixes (docs/PLAN_critical_fixes.md)
+Status key: **verified** = live check passed by the user; **offline** = logic checked with a fake DB and stubbed model, live Verify still open.
+
+- **Task 0 (prep):** `backend/scripts/dump_proposal.py <id>` prints a proposal's questions, categories, statuses, answers and evidence from Mongo. Read-only. The demo form is a digital PDF with a text layer. *Interview run and opencode warm-up were manual and are not recorded here.*
+- **Task 1 (health-only questions):** **verified.** Digital PDFs are read from their text layer, with no vision call. Scanned files go to vision with a verbatim-copy instruction. One proposal-agent call classifies every question as HEALTH, LIFESTYLE or OTHER. OTHER is stored as `skipped` and hidden. Bare row labels such as "2a" are dropped. The keyword fallback is removed. Failures set `extract_failed` with a message.
+- **Task 2 (safe matching):** *offline.* Only `completed` (confirmed) interviews are used. No model call otherwise; status becomes `needs_confirmed_history`. The matcher returns `answered` / `needs_confirmation` / `missing`. An `answered` result without evidence is downgraded to `missing`. Evidence is shown in the UI. Gap-filled answers survive a re-match.
+- **Task 3 (gap-fill and review):** *offline.* Gap questions use the confirmed summary as context. Saving a gap answer makes one model call. Review edits go through `POST /api/proposals/{id}/questions/{qid}/answer` with no model call. `POST /api/proposals/{id}/confirm` sets `ready` once every answer is filled. Print uses CSS so only the review table and disclaimer print.
+- **Task 4 (interview fixes):** *offline.* The turn is claimed before any slow work, so a double submit saves once. An AI failure returns 502 and keeps the answer; resume asks the next question from the last answer. Past 12 answers, a fixed final-disclosure question is asked, then the interview ends, with no model call. Interview turns send an empty system prompt, because the declare agent already carries DECLARE.md. `declare_interview_service.py` now defines its logger.
+- **Task 5 (end-to-end and demo prep):** *not run.* Needs a live opencode model and a brand-new user. See `docs/DEMO_SCRIPT.md`.
+
+### Known issues / open items
+- Model quota: the `proposal` agent's model is set in the user's global opencode config. The free model hit its quota; switch to a provider that has quota, or the proposal steps fail with the "did not respond" message.
+- Groq token limits: the matching, gap-fill and interview prompts can be large. A per-minute limit can cause 502s; reduce the history sent if this happens.
+- Interview retry: after a 502 on submit, reload `/interview`. Re-submitting the same answer returns "already answered".
+- Form sub-fields such as "Quantity per day:" are dropped by the classifier prompt. The model may still list some; check with `dump_proposal.py`.
+- Test log in `docs/PLAN_critical_fixes.md` is not yet filled in from live runs.

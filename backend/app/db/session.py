@@ -43,3 +43,4 @@ async def ensure_indexes(db) -> None:
     await db.interview_summaries.create_index("session_id", unique=True)
     await db.proposal_forms.create_index([("user_id", 1), ("created_at", -1)])
     await db.proposal_questions.create_index([("proposal_id", 1), ("order", 1)])
+    await db.form_extractions.create_index("sha256")

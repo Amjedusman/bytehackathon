@@ -29,6 +29,7 @@ export function RegisterPage() {
 
   return (
     <div className="auth-card">
+      <p className="brand" style={{ margin: "0 0 28px" }}>Hackie</p>
       <h1>Create account</h1>
       <p className="muted">Register to start your medical history and insurance proposal workflow.</p>
       <form onSubmit={onSubmit} className="form">

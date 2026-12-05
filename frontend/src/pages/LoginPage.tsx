@@ -27,6 +27,7 @@ export function LoginPage() {
 
   return (
     <div className="auth-card">
+      <p className="brand" style={{ margin: "0 0 28px" }}>Hackie</p>
       <h1>Log in</h1>
       <p className="muted">Welcome back. Sign in with your email and password.</p>
       <form onSubmit={onSubmit} className="form">
