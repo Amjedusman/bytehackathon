@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "declare",
+  // Per-agent prompts. Do NOT use top-level "instructions" for DECLARE.md:
+  // those apply to every agent, which made the proposal tasks behave like the interview.
+  "agent": {
+    "declare": {
+      "description": "Adaptive insurance medical disclosure interview assistant",
+      "mode": "primary",
+      "prompt": "{file:./DECLARE.md}"
+    },
+    "proposal": {
+      "description": "Proposal form extraction, matching and gap-fill (JSON utility)",
+      "mode": "primary",
+      "prompt": "{file:./.opencode/prompts/proposal.md}"
+    }
+  }
+}
