@@ -10,14 +10,14 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "Hackie API"
+    app_name: str = "MediTrace API"
     env: str = "dev"
     debug: bool = True
     cors_origins: str = "http://localhost:5173"
 
     # MongoDB
     mongodb_uri: str = "mongodb://localhost:27017"
-    mongodb_db_name: str = "hackie"
+    mongodb_db_name: str = "meditrace"
 
     jwt_secret: str = "change-me-in-production-use-a-long-random-secret"
     jwt_algorithm: str = "HS256"

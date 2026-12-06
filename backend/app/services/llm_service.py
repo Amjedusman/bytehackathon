@@ -13,7 +13,7 @@ from app.core.config import settings
 def _workdir() -> str:
     p = Path(settings.opencode_workdir)
     if not p.is_absolute():
-        # Prefer the project root (Hackie) when running from backend/.
+        # Prefer the project root (MediTrace) when running from backend/.
         cwd = Path.cwd().resolve()
         if cwd.name == "backend" and (cwd.parent / "docs").exists():
             base = cwd.parent

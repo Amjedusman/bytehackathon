@@ -75,7 +75,7 @@ export function JourneyPage() {
         setStage('summary')
       }
     } catch (e: any) {
-      setLoadError(e?.message || 'Could not reach Hackie.')
+      setLoadError(e?.message || 'Could not reach MediTrace.')
       setStage('error')
     }
   }, [enterFormStep])
@@ -94,7 +94,7 @@ export function JourneyPage() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <span className="brand">Hackie</span>
+        <span className="brand">MediTrace</span>
         <div className="topbar-right">
           {user?.name && <span>{user.name}</span>}
           <button className="quiet" onClick={() => void logout()}>

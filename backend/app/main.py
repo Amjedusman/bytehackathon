@@ -1,4 +1,5 @@
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,7 +11,7 @@ from app.api.routes.onboarding import router as onboarding_router
 from app.api.routes.proposal import router as proposal_router
 from app.core.config import settings
 from app.db.session import close_db, ensure_indexes, get_database
-from app.services.vision_service import get_vision_status
+from app.services.vision_service import get_vision_status, warm_vision_model
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,6 +25,7 @@ async def lifespan(app: FastAPI):
     db = get_database()
     await ensure_indexes(db)
     logger.info("vision status at startup: %s", get_vision_status())
+    threading.Thread(target=warm_vision_model, name="vision-warmup", daemon=True).start()
     yield
     await close_db()
 

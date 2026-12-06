@@ -1,4 +1,4 @@
-# Hackie
+# MediTrace
 
 Medical history and insurance proposal workflow app.
 

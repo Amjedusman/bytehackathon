@@ -9,6 +9,10 @@ export type InterviewQuestion = {
   category: string | null
   allow_image_upload: boolean
   vision_reason?: string | null
+  /** Tap-to-answer options for screening questions, e.g. Yes / No. */
+  answer_choices?: string[] | null
+  /** Areas finished so far, out of the total, shown as progress. */
+  progress?: { done: number; total: number } | null
 }
 
 export type InterviewTurn = {

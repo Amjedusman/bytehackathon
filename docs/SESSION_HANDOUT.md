@@ -1,4 +1,4 @@
-# Hackie — Session Handover
+# MediTrace — Session Handover
 
 ## What this project is
 Medical history + insurance proposal workflow app (per `docs/medical_history_insurance_workflow.md`).

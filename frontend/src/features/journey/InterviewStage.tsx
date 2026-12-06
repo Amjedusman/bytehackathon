@@ -19,20 +19,23 @@ export function InterviewStage({ initialQuestion, initialHistory, onFinished }: 
   const [image, setImage] = useState<File | null>(null)
   const [error, setError] = useState<string | null>(null)
   const boxRef = useRef<HTMLTextAreaElement>(null)
-  const endRef = useRef<HTMLDivElement>(null)
+  // The newest item (the answer being read, or the next question) is brought to the top of the view.
+  // Only one of these is mounted at a time, so the scroll uses whichever exists.
+  const pendingRef = useRef<HTMLLIElement>(null)
+  const promptRef = useRef<HTMLDivElement>(null)
 
-  // Keep the cursor in the answer box: the next question is one keystroke away.
+  // Keep the cursor in the answer box. preventScroll: focusing must not undo the scroll below.
   useEffect(() => {
-    if (!pending) boxRef.current?.focus()
+    if (!pending) boxRef.current?.focus({ preventScroll: true })
   }, [current.turn_id, pending])
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    ;(pendingRef.current ?? promptRef.current)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, [history.length, pending, current.turn_id])
 
-  const send = async () => {
+  const send = async (choice?: string) => {
     if (pending || !current.turn_id || !current.question) return
-    const answer = text.trim()
+    const answer = (choice ?? text).trim()
     if (!answer && !image) return
 
     const sentImage = image
@@ -42,7 +45,7 @@ export function InterviewStage({ initialQuestion, initialHistory, onFinished }: 
     }
     // Show the answer immediately; the next question follows when the model replies.
     setPending(item)
-    setText('')
+    if (choice === undefined) setText('')
     setImage(null)
     setError(null)
     try {
@@ -85,7 +88,7 @@ export function InterviewStage({ initialQuestion, initialHistory, onFinished }: 
           </li>
         ))}
         {pending && (
-          <li className="exchange">
+          <li className="exchange" ref={pendingRef}>
             <p className="past-q">{pending.question}</p>
             <p className="past-a pending">{pending.answer}</p>
           </li>
@@ -93,16 +96,31 @@ export function InterviewStage({ initialQuestion, initialHistory, onFinished }: 
       </ol>
 
       {!pending && current.question && (
-        <div className="prompt question">
-          <p className="step-count">Question {history.length + 1}</p>
+        <div className="prompt question" ref={promptRef}>
+          <p className="step-count">
+            {current.progress && current.question_type === 'SCREENING'
+              ? `Area ${Math.min(current.progress.done + 1, current.progress.total)} of ${current.progress.total}`
+              : current.question_type === 'FOLLOW_UP'
+                ? 'Follow-up'
+                : current.question_type === 'FINAL_REVIEW'
+                  ? 'Last check'
+                  : `Question ${history.length + 1}`}
+          </p>
           {current.message && <p className="ack">{current.message}</p>}
           <h2>{current.question}</h2>
+          {current.answer_choices && current.answer_choices.length > 0 && (
+            <div className="choices">
+              {current.answer_choices.map((choice) => (
+                <button key={choice} type="button" className="choice" disabled={!!pending} onClick={() => void send(choice)}>
+                  {choice}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {pending && <Thinking label="Reading your answer" />}
-
-      <div ref={endRef} />
 
       {error && <Notice>{error}</Notice>}
 

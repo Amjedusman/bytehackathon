@@ -1,4 +1,4 @@
-# Hackie — Hackathon plan (3–5 hours)
+# MediTrace — Hackathon plan (3–5 hours)
 
 **Goal:** one reliable end-to-end demo:
 interview → confirmed medical history → upload proposal form → only the **health** questions shown → suggested disclosure answers (with evidence) → customer reviews and confirms.

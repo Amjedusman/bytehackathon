@@ -1,21 +1,21 @@
 services:
   db:
     image: postgres:16
-    container_name: hackie-db
+    container_name: meditrace-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: hackie
+      POSTGRES_DB: meditrace
     ports:
       - "5432:5432"
     volumes:
-      - hackie_pgdata:/var/lib/postgresql/data
+      - meditrace_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d hackie"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d meditrace"]
       interval: 5s
       timeout: 5s
       retries: 10
 
 volumes:
-  hackie_pgdata:
+  meditrace_pgdata:

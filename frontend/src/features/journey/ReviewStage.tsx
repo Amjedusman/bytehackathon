@@ -92,7 +92,7 @@ export function ReviewStage({ proposal: initial, onConfirmed, onUploadDifferentF
         </button>
       </div>
 
-      <p className="disclaimer">Hackie helps prepare accurate answers. It does not decide eligibility.</p>
+      <p className="disclaimer">MediTrace helps prepare accurate answers. It does not decide eligibility.</p>
     </section>
   )
 }

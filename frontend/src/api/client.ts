@@ -1,6 +1,6 @@
 import type { AuthResponse } from '../types/auth'
 
-const REFRESH_KEY = 'hackie_refresh_token'
+const REFRESH_KEY = 'meditrace_refresh_token'
 
 let accessToken: string | null = null
 let refreshToken: string | null = localStorage.getItem(REFRESH_KEY)

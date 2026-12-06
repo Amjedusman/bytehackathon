@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -79,7 +80,30 @@ async def _next_turn_index(db, session_id: str) -> int:
     return (int(last["turn_index"]) + 1) if last else 1
 
 
-INTERVIEW_TURN_CAP = 12
+# Coverage: every area below gets one screening question, asked in code, in this order.
+# The model is only used for follow-up questions inside an area the customer said yes to.
+INTERVIEW_HARD_CAP = 45          # safety net, not the normal end: the normal end is every area covered
+COVERAGE_FOLLOWUP_LIMIT = 3      # follow-up questions per "yes" area
+INTERVIEW_INTRO = (
+    "I will ask one quick question about each area of your health. "
+    "Tap Yes or No, or type a short answer if you prefer."
+)
+COVERAGE_AREAS: list[dict[str, str]] = [
+    {"key": "MEDICATIONS", "label": "Medicines", "question": "Do you take any medicines regularly, or have you taken any in the last 12 months?"},
+    {"key": "CARDIOVASCULAR", "label": "Heart and blood pressure", "question": "Do you have, or have you ever had, high blood pressure, a heart problem, a heart attack, a stroke, or any blood vessel problem?"},
+    {"key": "DIABETES_ENDOCRINE", "label": "Diabetes and hormones", "question": "Do you have, or have you ever had, diabetes, a thyroid problem, or any other hormone problem?"},
+    {"key": "RESPIRATORY", "label": "Lungs and breathing", "question": "Do you have, or have you ever had, asthma, tuberculosis, or any lung or breathing problem?"},
+    {"key": "KIDNEY_DIGESTIVE", "label": "Kidney, liver and stomach", "question": "Do you have, or have you ever had, a kidney, bladder, liver, gall bladder, stomach or bowel problem, piles or a hernia?"},
+    {"key": "CANCER_GROWTHS", "label": "Cancer and growths", "question": "Have you ever had cancer, a tumour, a lump, a cyst or any other growth?"},
+    {"key": "NEURO_MENTAL", "label": "Brain, nerves and mind", "question": "Do you have, or have you ever had, epilepsy or fits, a nerve or brain condition, or a mental health condition such as depression or anxiety?"},
+    {"key": "BONE_SENSORY", "label": "Bones, joints and senses", "question": "Do you have, or have you ever had, a bone, joint or spine problem, or any problem with your eyes, ears, nose or throat?"},
+    {"key": "BLOOD_AUTOIMMUNE_INFECTIOUS", "label": "Blood and infections", "question": "Do you have, or have you ever had, a blood disorder, an autoimmune condition, HIV, hepatitis, or a sexually transmitted infection?"},
+    {"key": "REPRODUCTIVE", "label": "Reproductive health", "question": "Do you have, or have you ever had, a reproductive or gynaecological condition, or a pregnancy complication?"},
+    {"key": "HOSPITALIZATION", "label": "Hospital stays and surgery", "question": "In the last 5 years, have you been admitted to hospital, or had any surgery or procedure?"},
+    {"key": "TESTS_INVESTIGATIONS", "label": "Tests and scans", "question": "Have you had any test, scan or investigation that found a condition or needed follow-up?"},
+    {"key": "LIFESTYLE", "label": "Smoking, alcohol and work", "question": "Do you smoke or use tobacco, drink alcohol, or do a job or hobby with a specific hazard?"},
+    {"key": "GENERAL", "label": "Anything else", "question": "Is there any other illness, injury or condition you have, or are being treated for, that we have not covered?"},
+]
 TURN_TEXT_LIMIT = 200
 FINAL_DISCLOSURE_QUESTION = (
     "Is there anything else about your health, medicines, or medical history that you have not told us yet "
@@ -121,22 +145,6 @@ def _latest_answer_payload(turn: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _fallback_first_question() -> dict[str, Any]:
-    return {
-        "message": "I'll help you review your health and medical history so important information is not missed in your insurance application. You can answer in your own words, and you may upload prescriptions, medicine photos, or medical reports when helpful.",
-        "question": "Do you have any ongoing health problems, disabilities, or medical conditions you were born with, or any condition you are currently being treated for?",
-        "question_type": "SCREENING",
-        "category": "GENERAL",
-        "allow_image_upload": True,
-        "branch": {"condition": None, "depth": 0, "status": "ACTIVE"},
-        "extracted_facts": [],
-        "evidence_findings": [],
-        "disclosure_gaps": [],
-        "category_updates": [],
-        "interview_status": "IN_PROGRESS",
-    }
-
-
 def _normalize_question_payload(payload: dict[str, Any]) -> dict[str, Any]:
     question = payload.get("question")
     if question is not None:
@@ -171,54 +179,74 @@ def _normalize_question_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "disclosure_gaps": payload.get("disclosure_gaps") if isinstance(payload.get("disclosure_gaps"), list) else [],
         "category_updates": payload.get("category_updates") if isinstance(payload.get("category_updates"), list) else [],
         "interview_status": interview_status,
+        "answer_choices": [str(c) for c in payload["answer_choices"]] if isinstance(payload.get("answer_choices"), list) else None,
         "raw": payload,
     }
 
 
-def _build_user_prompt(*, session: dict, turns: list[dict], latest_answer: dict[str, Any] | None, mode: str) -> str:
-    state = {
-        "session_id": str(session["id"]),
-        "purpose": session.get("purpose"),
-        "status": session.get("status"),
-        "category_states": session.get("category_states") or {},
-        "collected_facts_count": len(session.get("collected_facts") or []),
-        "disclosure_gaps_count": len(session.get("disclosure_gaps") or []),
-        "known_facts": (session.get("collected_facts") or [])[-30:],
-        "open_gaps": [g for g in (session.get("disclosure_gaps") or []) if isinstance(g, dict) and g.get("status") != "RESOLVED"][-20:],
-    }
-    payload = {
-        "mode": mode,
-        "state": state,
-        "recent_turns": _compact_turns(turns),
-        "latest_answer": latest_answer,
-        "instruction": (
-            "Ask the next best single question for insurance medical disclosure. "
-            "If an image/vision finding is present, use it as evidence and ask for clarification when needed. "
-            "Do not infer diagnosis from medicine name alone. "
-            "When enough info is collected across relevant categories and final review is done, return question=null and interview_status='REVIEW_REQUIRED'."
-        ),
-    }
-    return json.dumps(payload, ensure_ascii=False)
+INTERVIEW_RETRY_MESSAGE = "The interview assistant did not respond. Your answer was saved. Please try again."
+_NO_ANSWER = re.compile(r"^(no|none|nope|nothing)\b")
 
 
-def _forced_step(turns: list[dict]) -> dict[str, Any] | None:
-    """
-    Past the turn cap the interview stops choosing its own questions: it asks the fixed
-    final-disclosure question once, then ends for review. No model call, so it always finishes.
-    """
-    answered = [t for t in turns if t.get("answered_at")]
-    if len(answered) < INTERVIEW_TURN_CAP:
-        return None
-    final_asked = any(t.get("question_type") == "FINAL_REVIEW" for t in turns)
-    if not final_asked:
-        return _normalize_question_payload({
-            "message": "Thank you. We have covered the main areas. One last check before your summary.",
-            "question": FINAL_DISCLOSURE_QUESTION,
-            "question_type": "FINAL_REVIEW",
-            "category": "FINAL_REVIEW",
-            "allow_image_upload": True,
-            "interview_status": "IN_PROGRESS",
-        })
+def _initial_coverage() -> dict[str, dict[str, Any]]:
+    return {a["key"]: {"state": "pending", "followups": 0} for a in COVERAGE_AREAS}
+
+
+def _coverage_of(session: dict) -> dict[str, dict[str, Any]]:
+    stored = session.get("coverage") or {}
+    cov = _initial_coverage()
+    for key in cov:
+        if isinstance(stored.get(key), dict):
+            cov[key].update(stored[key])
+    return cov
+
+
+def _progress(cov: dict[str, dict[str, Any]]) -> dict[str, int]:
+    finished = sum(1 for v in cov.values() if v["state"] in {"negative", "done"})
+    return {"done": finished, "total": len(COVERAGE_AREAS)}
+
+
+def _apply_latest_answer(cov: dict[str, dict[str, Any]], latest: dict[str, Any]) -> None:
+    key = latest.get("category")
+    if key not in cov:
+        return
+    answer = str(latest.get("answer_text") or "").strip().lower()
+    if latest.get("question_type") == "SCREENING" and cov[key]["state"] == "pending":
+        if _NO_ANSWER.match(answer):
+            cov[key]["state"] = "negative"
+        else:
+            # "Yes", a description, or an image: ask for details. Unclear answers err on the side of asking.
+            cov[key]["state"] = "positive"
+            cov[key]["followups"] = 0
+    elif latest.get("question_type") == "FOLLOW_UP" and cov[key]["state"] == "positive":
+        cov[key]["followups"] = int(cov[key].get("followups", 0)) + 1
+
+
+def _screening_payload(area: dict[str, str]) -> dict[str, Any]:
+    normalized = _normalize_question_payload({
+        "message": None,
+        "question": area["question"],
+        "question_type": "SCREENING",
+        "category": area["key"],
+        "answer_choices": ["Yes", "No"],
+        "interview_status": "IN_PROGRESS",
+    })
+    normalized["allow_image_upload"] = False  # quick answers; images are offered on follow-ups
+    return normalized
+
+
+def _final_payload() -> dict[str, Any]:
+    return _normalize_question_payload({
+        "message": "Thank you. One last check before your summary.",
+        "question": FINAL_DISCLOSURE_QUESTION,
+        "question_type": "FINAL_REVIEW",
+        "category": "FINAL_REVIEW",
+        "allow_image_upload": True,
+        "interview_status": "IN_PROGRESS",
+    })
+
+
+def _end_payload() -> dict[str, Any]:
     return _normalize_question_payload({
         "message": "Thank you. Please review your summary.",
         "question": None,
@@ -228,23 +256,75 @@ def _forced_step(turns: list[dict]) -> dict[str, Any] | None:
     })
 
 
-INTERVIEW_RETRY_MESSAGE = "The interview assistant did not respond. Your answer was saved. Please try again."
-
-
-async def _call_declare_llm(*, session: dict, turns: list[dict], latest_answer: dict[str, Any] | None, mode: str) -> dict[str, Any]:
-    forced = _forced_step(turns)
-    if forced is not None:
-        return forced
-    user_prompt = _build_user_prompt(session=session, turns=turns, latest_answer=latest_answer, mode=mode)
+async def _followup_payload(*, session: dict, turns: list[dict], area: dict[str, str]) -> dict[str, Any] | None:
+    """The only model call in the interview. Returns None when the area needs no more detail."""
+    payload = {
+        "mode": "follow_up",
+        "area": area["label"],
+        "screening_question": area["question"],
+        "customer_answered_yes": True,
+        "area_turns": _compact_turns([t for t in turns if t.get("category") == area["key"]]),
+        "known_facts": (session.get("collected_facts") or [])[-30:],
+        "instruction": (
+            "The customer answered yes to this area. Ask ONE short follow-up question about this area only: "
+            "what the condition or medicine is, when it started or was taken, and whether it is still treated. "
+            "Do not ask again for anything already in area_turns. If you have these details, return question null. "
+            "Do not ask about any other area. "
+            'Return ONLY JSON: {"message":"short acknowledgement","question":"... or null","extracted_facts":[]}.'
+        ),
+    }
     try:
-        # system="" on purpose: the declare agent already carries DECLARE.md; sending it again doubled the prompt.
-        raw = await asyncio.to_thread(chat_json, system="", user=user_prompt)
-        return _normalize_question_payload(raw)
+        raw = await asyncio.to_thread(chat_json, system="", user=json.dumps(payload, ensure_ascii=False, default=str))
     except LLMServiceError as e:
-        if mode == "start":
-            return _normalize_question_payload(_fallback_first_question())
-        logger.exception("interview model call failed session_id=%s", session.get("id"))
+        logger.exception("interview follow-up call failed session_id=%s", session.get("id"))
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=INTERVIEW_RETRY_MESSAGE) from e
+    normalized = _normalize_question_payload(raw)
+    if not normalized["question"]:
+        return None
+    normalized.update(question_type="FOLLOW_UP", category=area["key"], allow_image_upload=True)
+    return normalized
+
+
+async def _next_step(*, session: dict, turns: list[dict], latest_answer: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    Decides the next question from coverage state, not from the model's free choice:
+    1. Every area gets its screening question, in order, so nothing is skipped.
+    2. A "yes" opens follow-ups for that area only (model), up to COVERAGE_FOLLOWUP_LIMIT.
+    3. When every area is done: the final-disclosure question, then the end.
+    """
+    cov = _coverage_of(session)
+    # The same answer must not be counted twice (for example when a resume re-reads it).
+    if latest_answer and latest_answer.get("question_id") != session.get("coverage_applied_to"):
+        _apply_latest_answer(cov, latest_answer)
+
+    answered = [t for t in turns if t.get("answered_at")]
+    if any(t.get("question_type") == "FINAL_REVIEW" and t.get("answered_at") for t in turns):
+        step = _end_payload()
+    elif len(answered) >= INTERVIEW_HARD_CAP:
+        step = _final_payload()
+    else:
+        step = None
+        for area in COVERAGE_AREAS:
+            state = cov[area["key"]]
+            if state["state"] == "pending":
+                step = _screening_payload(area)
+                break
+            if state["state"] == "positive":
+                if state["followups"] < COVERAGE_FOLLOWUP_LIMIT:
+                    follow = await _followup_payload(session=session, turns=turns, area=area)
+                    if follow is not None:
+                        step = follow
+                        break
+                state["state"] = "done"
+        if step is None:
+            step = _final_payload()
+
+    if not answered and step["question_type"] == "SCREENING":
+        step["message"] = INTERVIEW_INTRO
+    step["coverage"] = cov
+    step["progress"] = _progress(cov)
+    step["coverage_applied_to"] = latest_answer.get("question_id") if latest_answer else session.get("coverage_applied_to")
+    return step
 
 
 def _apply_state_updates(session: dict, normalized: dict[str, Any]) -> dict:
@@ -265,6 +345,11 @@ def _apply_state_updates(session: dict, normalized: dict[str, Any]) -> dict:
             gaps.append(gap)
     gaps = gaps[-200:]
 
+    if normalized.get("coverage") is not None:
+        labels = {"pending": "NOT_SCREENED", "negative": "SCREENED_NEGATIVE", "positive": "POSITIVE_REPORTED", "done": "DETAILS_COLLECTED"}
+        for key, state in normalized["coverage"].items():
+            cat_states[key] = labels.get(state["state"], "NOT_SCREENED")
+
     update: dict[str, Any] = {
         "category_states": cat_states,
         "collected_facts": facts,
@@ -272,6 +357,10 @@ def _apply_state_updates(session: dict, normalized: dict[str, Any]) -> dict:
         "current_category": normalized.get("category"),
         "updated_at": _now(),
     }
+    if normalized.get("coverage") is not None:
+        update["coverage"] = normalized["coverage"]
+        update["progress"] = normalized.get("progress")
+        update["coverage_applied_to"] = normalized.get("coverage_applied_to")
     if normalized.get("question") is None:
         status_val = "review_required" if normalized.get("interview_status") != "COMPLETED" else "completed"
         update["status"] = status_val
@@ -285,6 +374,7 @@ def _apply_state_updates(session: dict, normalized: dict[str, Any]) -> dict:
             "question_type": normalized["question_type"],
             "category": normalized["category"],
             "allow_image_upload": normalized["allow_image_upload"],
+            "answer_choices": normalized.get("answer_choices"),
             "branch": normalized.get("branch"),
         }
     session.update(update)
@@ -302,6 +392,8 @@ def _turn_to_question_response(session: dict, turn: dict, message: str | None = 
         "question_type": turn.get("question_type"),
         "category": turn.get("category"),
         "allow_image_upload": turn.get("allow_image_upload", False),
+        "answer_choices": turn.get("answer_choices"),
+        "progress": session.get("progress"),
     }
 
 
@@ -345,7 +437,7 @@ async def start_or_resume_interview(db, *, user_id) -> dict[str, Any]:
         # generate the next question from the last answered turn, so the interview does not restart.
         answered = [t for t in turns if t.get("answered_at")]
         last_answer = _latest_answer_payload(answered[-1]) if answered else None
-        normalized = await _call_declare_llm(session=existing, turns=turns, latest_answer=last_answer, mode="answer")
+        normalized = await _next_step(session=existing, turns=turns, latest_answer=last_answer)
         update = _apply_state_updates(existing, normalized)
         if normalized.get("question"):
             next_turn = {
@@ -356,6 +448,7 @@ async def start_or_resume_interview(db, *, user_id) -> dict[str, Any]:
                 "question_type": normalized["question_type"],
                 "category": normalized["category"],
                 "allow_image_upload": normalized["allow_image_upload"],
+                "answer_choices": normalized.get("answer_choices"),
                 "answer_text": None,
                 "answered_at": None,
                 "vision_reason": None,
@@ -395,7 +488,7 @@ async def start_or_resume_interview(db, *, user_id) -> dict[str, Any]:
     }
     await db.interview_sessions.insert_one(session)
 
-    normalized = await _call_declare_llm(session=session, turns=[], latest_answer=None, mode="start")
+    normalized = await _next_step(session=session, turns=[], latest_answer=None)
     update = _apply_state_updates(session, normalized)
 
     turn = {
@@ -406,6 +499,7 @@ async def start_or_resume_interview(db, *, user_id) -> dict[str, Any]:
         "question_type": normalized["question_type"],
         "category": normalized["category"],
         "allow_image_upload": normalized["allow_image_upload"],
+        "answer_choices": normalized.get("answer_choices"),
         "answer_text": None,
         "answered_at": None,
         "vision_reason": None,
@@ -493,6 +587,10 @@ async def submit_answer(db, *, session_id, user_id, turn_id, answer_text: str | 
                 filename=saved["original_name"],
                 content_type=saved["content_type"],
                 content=saved["bytes"],
+                # Interview uploads are medicine photos and reports: short output, smaller image.
+                compact=True,
+                max_tokens=300,
+                max_dim=896,
             )
             vision_reason = vision_payload.get("real_world_reason")
             vf = {
@@ -545,7 +643,7 @@ async def submit_answer(db, *, session_id, user_id, turn_id, answer_text: str | 
     turns = await _get_turns(db, session["id"])
     latest_answer = _latest_answer_payload(turn)
 
-    normalized = await _call_declare_llm(session=session, turns=turns, latest_answer=latest_answer, mode="answer")
+    normalized = await _next_step(session=session, turns=turns, latest_answer=latest_answer)
     update = _apply_state_updates(session, normalized)
 
     next_turn = None
@@ -558,6 +656,7 @@ async def submit_answer(db, *, session_id, user_id, turn_id, answer_text: str | 
             "question_type": normalized["question_type"],
             "category": normalized["category"],
             "allow_image_upload": normalized["allow_image_upload"],
+            "answer_choices": normalized.get("answer_choices"),
             "answer_text": None,
             "answered_at": None,
             "vision_reason": None,

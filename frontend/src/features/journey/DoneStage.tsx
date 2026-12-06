@@ -33,7 +33,7 @@ export function DoneStage({ proposal, onUploadAnotherForm }: Props) {
             </li>
           ))}
         </ol>
-        <p className="disclaimer">Hackie helps prepare accurate answers. It does not decide eligibility.</p>
+        <p className="disclaimer">MediTrace helps prepare accurate answers. It does not decide eligibility.</p>
       </div>
     </section>
   )
